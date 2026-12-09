@@ -966,7 +966,7 @@ else{if(saved&&saved.players)S=null;renderSetup()}
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
 import { getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail, updateProfile, signOut } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js";
-import { getFirestore, initializeFirestore, persistentLocalCache, doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot, runTransaction, serverTimestamp, increment } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
+import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot, runTransaction, serverTimestamp, increment } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyAblVxDNGa6Q6LlFLFckZMmu8UiaxOmL1g",
@@ -978,8 +978,21 @@ const firebaseConfig = {
 };
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
-let db;
-try { db = initializeFirestore(app, { localCache: persistentLocalCache() }); } catch (e) { db = getFirestore(app); }
+// Memory-only cache: the game keeps its own copy on the device, and Firestore's IndexedDB cache can get stuck
+const db = getFirestore(app);
+// If Firestore hits an internal error it stops working until the page reloads, so reload once quietly
+function fatal(e) {
+  const m = String((e && (e.message || e.reason?.message)) || e || '');
+  if (!m.includes('INTERNAL ASSERTION FAILED')) return false;
+  if (!sessionStorage.getItem('wc.reloaded')) {
+    sessionStorage.setItem('wc.reloaded', '1');
+    window.WC?.toast('Reconnecting to the online game…');
+    setTimeout(() => location.reload(), 900);
+  }
+  return true;
+}
+addEventListener('unhandledrejection', e => { if (fatal(e.reason)) e.preventDefault(); });
+addEventListener('error', e => { if (fatal(e.error || e.message)) e.preventDefault(); });
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1204,7 +1217,7 @@ op.addEventListener('click', async e => {
   else if (a === 'copy') { try { await navigator.clipboard.writeText(roomData.code); b.textContent = 'Copied'; } catch (_) { b.textContent = 'Copy not allowed'; } }
 });
 const oerr = t => { const m = $('oMsg'); if (m) m.textContent = t; else renderOnline(t); };
-const ferr = e => e.code === 'permission-denied' ? 'The database rules are blocking online games. Update the Firestore Rules.' : e.code === 'unavailable' ? 'No internet connection.' : (e.message || String(e));
+const ferr = e => fatal(e) ? 'Reconnecting…' : e.code === 'permission-denied' ? 'The database rules are blocking online games. Update the Firestore Rules.' : e.code === 'unavailable' ? 'No internet connection.' : (e.message || String(e));
 
 async function create() {
   oerr('Creating…');
@@ -1271,12 +1284,13 @@ async function leave() {
   stopRoom(); om.hidden = true;
   window.WC.toast(d && d.status === 'playing' ? 'You left the online game. Rejoin any time with the same code.' : 'Left the online game.');
 }
+let retries = 0;
 function listen(code) {
   if (unsub) unsub();
   room = code; localStorage.setItem('wc.room', code);
   unsub = onSnapshot(roomRef(code), snap => {
     if (!snap.exists()) { const host = roomData && roomData.host === U?.uid; stopRoom(); om.hidden = true; if (!host) window.WC.toast('The online game was closed by the host.'); return; }
-    const d = snap.data(); roomData = d;
+    const d = snap.data(); roomData = d; retries = 0; sessionStorage.removeItem('wc.reloaded');
     if (!d.members.includes(U.uid)) { stopRoom(); return; }
     if (d.status === 'lobby') { if (!om.hidden || !window.WC.isOnline()) { renderOnline(); om.hidden = false; } return; }
     if (!d.state) return;
@@ -1288,7 +1302,12 @@ function listen(code) {
     }
     if ((d.v || 0) > Math.max(lastV, myMaxV) && !writing) { lastV = myMaxV = d.v; window.WC.remoteState(JSON.parse(d.state)); }
     if (!om.hidden) renderOnline();
-  }, e => { window.WC.toast('Lost the connection to the online game: ' + ferr(e)); });
+  }, e => {
+    unsub = null;
+    if (fatal(e)) return;
+    if (retries++ < 5 && room === code) { setTimeout(() => { if (room === code) listen(code); }, 3000 * retries); return; }
+    window.WC.toast('Lost the connection to the online game. ' + ferr(e));
+  });
 }
 window.roomSave = S => { if (!room) return; latest = S; dirty = true; if (!writing) pump(); };
 async function pump() {
